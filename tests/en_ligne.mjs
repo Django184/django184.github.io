@@ -3,8 +3,9 @@
 // - passeurs.json, à la racine, prouve que la publication de ce dépôt est en ligne (attente bornée) ;
 // - pour chaque ancienne adresse (/panier-temoin/, /minuterie/…), GitHub Pages sert le dépôt de
 //   projet du même nom tant qu'il publie encore son site : c'est attendu, et signalé, tant que ce
-//   dépôt est public avec GitHub Pages. Dès qu'il ne publie plus (dépôt privé, Pages coupé),
-//   ce dépôt doit servir le passeur, à l'identique : sinon, échec.
+//   dépôt est public avec GitHub Pages (l'ancienne version de l'app, ou un passeur publié par le
+//   dépôt de l'app). Dès qu'il ne publie plus (dépôt privé, Pages coupé), ce dépôt doit servir le
+//   passeur, à l'identique : sinon, échec.
 // Lancer : node tests/en_ligne.mjs [https://django184.github.io]
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -56,11 +57,14 @@ for (const chemin of Object.keys(liste)) {
     ok(true, `${chemin} : passeur de ce dépôt servi à l'identique`);
     resume.push(`| \`${chemin}\` | ✅ ce dépôt |`);
   } else if (projetPublie) {
+    // Passeur publié par le dépôt de l'app (étape 3 de Panier Témoin et de Ma journée), ou ancienne
+    // version de l'app (Pratique Guitare : son passeur, ici, prend le relais au passage du dépôt en privé).
     const ancienPasseur = etats.every((e) => e.statut === 200) && etats[0].passeur;
-    console.log(`::notice::${chemin} : servi par le dépôt de projet ${depot} (public, GitHub Pages actif)${ancienPasseur ? ", passeur de la version précédente" : ""}.`);
+    const servi = ancienPasseur ? "passeur du dépôt de l'app" : "ancienne version de l'app, passeur en attente du passage du dépôt en privé";
+    console.log(`::notice::${chemin} : servi par le dépôt de projet ${depot} (public, GitHub Pages actif) : ${servi}.`);
     console.log(`• ${chemin} : servi par le dépôt de projet ${depot} (attendu tant qu'il publie)`);
-    ok(ancienPasseur, `${chemin} : un passeur est servi (dépôt de projet)`);
-    resume.push(`| \`${chemin}\` | ⏳ dépôt de projet \`${depot}\` (public, Pages actif)${ancienPasseur ? "" : " — ❌ pas de passeur"} |`);
+    ok(etats[0].statut === 200, `${chemin} : le dépôt de projet sert une page (${servi})`);
+    resume.push(`| \`${chemin}\` | ⏳ dépôt de projet \`${depot}\` (public, Pages actif : ${servi})${etats[0].statut === 200 ? "" : " — ❌ rien de servi"} |`);
   } else {
     ok(false, `${chemin} : le dépôt de projet ne publie plus, mais ce dépôt n'est pas servi à l'identique (${etats.map((e) => `${e.f} ${e.statut}`).join(", ")})`);
     resume.push(`| \`${chemin}\` | ❌ ni ce dépôt ni le projet |`);

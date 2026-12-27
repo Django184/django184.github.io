@@ -1,13 +1,15 @@
 // Passeurs des anciennes adresses (ECOSYSTEME.md §7.4), de bout en bout dans Chromium.
 //
 // Deux serveurs locaux = deux origines :
-//   - l'ancienne (comme django184.github.io) sert d'abord deux apps installées simulées
-//     (/panier-temoin/ et /minuterie/ : service worker en cache d'abord, données dans le stockage,
-//     plus les données d'une app voisine), puis ce dépôt, comme GitHub Pages ;
+//   - l'ancienne (comme django184.github.io) sert d'abord trois apps installées simulées
+//     (/panier-temoin/, /minuterie/ et /guitar/ : service worker en cache d'abord, données dans le
+//     stockage, plus les données d'une app voisine), puis ce dépôt, comme GitHub Pages ;
 //   - la nouvelle (comme *.pages.dev) est une page témoin qui reçoit le lien.
 // On vérifie : service worker d'autodestruction, lien transmis, ce qui part et ce qui ne part pas,
 // effacement des seules données de l'app, données et caches des voisines intacts, liens de Claude,
 // cas sans données et données illisibles, aucune erreur de page ni violation de CSP.
+// Pratique Guitare (partitions dans IndexedDB, trop lourdes pour un lien) : sauvegarde .zip
+// enregistrée depuis la page, relue ici, effacement seulement sur demande, réglages seuls dans le lien.
 // La reprise réelle à l'arrivée est testée dans le dépôt de chaque app (scripts/demenagement.mjs,
 // tests/demenagement.mjs), avec ces mêmes fichiers.
 //
@@ -16,6 +18,7 @@ import http from "node:http";
 import { readFile } from "node:fs/promises";
 import { extname, join, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
+import { inflateRawSync } from "node:zlib";
 import { chromium } from "playwright";
 
 const RACINE = fileURLToPath(new URL("..", import.meta.url));
@@ -43,7 +46,7 @@ const TEMOIN = "<!doctype html><meta charset=utf-8><title>Nouvelle adresse</titl
 const neuf = http.createServer((req, res) => { res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" }); res.end(TEMOIN); });
 await new Promise((r) => neuf.listen(0, r));
 const NOUVELLE = `http://127.0.0.1:${neuf.address().port}/`;   // autre hôte : autre origine
-const DESTINATION = { "/panier-temoin/": NOUVELLE + "panier/", "/minuterie/": NOUVELLE + "journee/" };
+const DESTINATION = { "/panier-temoin/": NOUVELLE + "panier/", "/minuterie/": NOUVELLE + "journee/", "/guitar/": NOUVELLE + "guitare/" };
 
 // Ancienne origine : apps installées simulées, puis ce dépôt (comme GitHub Pages).
 const ANCIENNE_PAGE = '<!doctype html><title>Ancienne app</title><script src="ancienne.js"></script><p>ancienne app</p>';
@@ -59,13 +62,14 @@ self.addEventListener("fetch", (e) => {
 const ANCIENS_SW = {
   "/panier-temoin/": ancienSw('"workbox-precache-v2-" + self.registration.scope'),   // nom des caches Workbox
   "/minuterie/": ancienSw('"ma-journee-0123456789ab"'),
+  "/guitar/": ancienSw('"workbox-precache-v2-" + self.registration.scope'),
 };
-let enPasseur = false;
+const enPasseur = new Set();   // anciennes adresses qui servent déjà ce dépôt
 
 const ancien = http.createServer(async (req, res) => {
   const chemin = new URL(req.url, "http://x").pathname;
   const app = Object.keys(liste).find((p) => chemin.startsWith(p));
-  if (!enPasseur && app) {
+  if (app && !enPasseur.has(app)) {
     const fichier = chemin.slice(app.length) || "index.html";
     const corps = { "index.html": ANCIENNE_PAGE, "ancienne.js": ANCIENNE_JS, "sw.js": ANCIENS_SW[app] }[fichier];
     if (corps === undefined) { res.writeHead(404).end(); return; }
@@ -97,6 +101,24 @@ function enveloppe(url) {
   const m = /#\/demenagement\/([A-Za-z0-9_-]+)$/.exec(url);
   if (!m) return null;
   return JSON.parse(Buffer.from(m[1].replace(/-/g, "+").replace(/_/g, "/"), "base64").toString("utf8"));
+}
+// Archive .zip (sauvegarde de Pratique Guitare) : fichiers par nom, stockés ou compressés (deflate).
+function lireZip(octets) {
+  let fin = octets.length - 22;
+  while (fin >= 0 && octets.readUInt32LE(fin) !== 0x06054b50) fin--;
+  const fichiers = new Map();
+  if (fin < 0) return fichiers;
+  let p = octets.readUInt32LE(fin + 16);
+  for (let i = 0; i < octets.readUInt16LE(fin + 10); i++) {
+    const methode = octets.readUInt16LE(p + 10), taille = octets.readUInt32LE(p + 20), lg = octets.readUInt16LE(p + 28);
+    const local = octets.readUInt32LE(p + 42);
+    const nom = octets.subarray(p + 46, p + 46 + lg).toString("utf8");
+    const debut = local + 30 + octets.readUInt16LE(local + 26) + octets.readUInt16LE(local + 28);
+    const brut = octets.subarray(debut, debut + taille);
+    fichiers.set(nom, methode === 8 ? inflateRawSync(brut) : Buffer.from(brut));
+    p += 46 + lg + octets.readUInt16LE(p + 30) + octets.readUInt16LE(p + 32);
+  }
+  return fichiers;
 }
 // État de l'ancienne origine, lu depuis une ressource qui ne redirige pas.
 async function etatAncien(contexte) {
@@ -161,7 +183,8 @@ const avant = await etatAncien(contexte);
 ok(avant.scopes.includes("/panier-temoin/") && avant.scopes.includes("/minuterie/"), "ancienne adresse : les deux apps installées");
 
 // 2. L'ancienne adresse sert ce dépôt. Panier Témoin vérifie la mise à jour de son service worker.
-enPasseur = true;
+enPasseur.add("/panier-temoin/");
+enPasseur.add("/minuterie/");
 await panier.evaluate(() => navigator.serviceWorker.getRegistration().then((r) => r.update())).catch(() => {});
 ok(await attendreAdresse(panier, DESTINATION["/panier-temoin/"]), "Panier Témoin : fenêtre rechargée puis renvoyée vers la nouvelle adresse");
 const envP = enveloppe(panier.url());
@@ -209,6 +232,119 @@ ok(await attendreAdresse(claude, DESTINATION["/panier-temoin/"]) && new URL(clau
 etat = await etatAncien(contexte2);
 ok(etat.cles.join() === "panier-temoin:preferences", "lien de recette : session et carte effacées, réglages gardés pour un prochain passage");
 
+// 4 bis. Pratique Guitare : partitions dans IndexedDB, sauvegarde .zip enregistrée depuis la page.
+const BASE_GUITARE = "pratique-guitare";
+const guitare = await navigateur.newContext({ locale: "fr-CH", acceptDownloads: true });
+surveiller(guitare);
+const g = await guitare.newPage();
+await g.goto(ANCIENNE + "/guitar/");
+await g.evaluate(async (nom) => {
+  const db = await new Promise((ok, ko) => {
+    const r = indexedDB.open(nom, 2);
+    r.onupgradeneeded = () => { r.result.createObjectStore("entries", { keyPath: "id" }); r.result.createObjectStore("files"); };
+    r.onsuccess = () => ok(r.result);
+    r.onerror = () => ko(r.error);
+  });
+  const reglages = { trackIndex: 0, speed: 0.75, loop: true, wholeBars: true, selection: null };
+  const tx = db.transaction(["entries", "files"], "readwrite");
+  const fiches = tx.objectStore("entries");
+  const fichiers = tx.objectStore("files");
+  fiches.put({ id: "g-1", fileName: "exercice.gp5", title: "Exercice", artist: "", format: "gp3-5", size: 4, addedAt: 1, openedAt: 3, settings: reglages,
+    media: { kind: "audio", name: "prise.m4a", type: "audio/mp4", size: 3 } });
+  fichiers.put(new Uint8Array([1, 2, 3, 4]).buffer, "g-1");
+  fichiers.put(new Uint8Array([9, 8, 7]).buffer, "g-1:media");
+  const xml = new TextEncoder().encode("<score-partwise>" + "<measure/>".repeat(400) + "</score-partwise>");
+  fiches.put({ id: "g-2", fileName: "etude.pdf", title: "Étude", artist: "", format: "musicxml", origin: "pdf", size: xml.length, addedAt: 2, openedAt: 2, settings: reglages });
+  fichiers.put(xml.buffer, "g-2");
+  fiches.put({ id: "g-3", fileName: "perdue.gp5", title: "Sans fichier", artist: "", format: "gp3-5", size: 9, addedAt: 1, openedAt: 1, settings: reglages });
+  await new Promise((ok) => { tx.oncomplete = ok; });
+  db.close();
+  localStorage.setItem("pg.a4", "442");
+  localStorage.setItem("pg.theme", '"light"');
+  localStorage.setItem("pg.reprise", '{"g-1":{"tick":0,"bar":3,"at":1}}');
+  localStorage.setItem("pg.youtubeKey", "cle-youtube-factice");
+  localStorage.setItem("journee-timers-v1", '{"voisine":true}');   // app voisine de l'origine
+}, BASE_GUITARE);
+await g.evaluate(() => navigator.serviceWorker.ready);
+await g.reload();
+await g.waitForFunction(() => !!navigator.serviceWorker.controller);
+await g.evaluate(() => caches.open("ma-journee-voisine").then((c) => c.put("/minuterie/x", new Response("x"))));
+
+enPasseur.add("/guitar/");
+await g.evaluate(() => navigator.serviceWorker.getRegistration().then((r) => r.update())).catch(() => {});
+const finAttente = Date.now() + 15000;
+while (Date.now() < finAttente && !(await g.locator("#etapes").isVisible().catch(() => false))) await g.waitForTimeout(100);
+ok(await g.locator("#etapes").isVisible(), "Pratique Guitare : fenêtre rechargée sur le passeur, étapes affichées");
+ok(g.url() === ANCIENNE + "/guitar/", "Pratique Guitare avec des partitions : pas de redirection");
+ok((await g.textContent("#etat")).includes("2\u00a0partitions sont encore sur cet appareil"), "Pratique Guitare : les 2 partitions qui ont un fichier sont comptées");
+ok((await g.getAttribute("#ouvrir", "href")) === DESTINATION["/guitar/"] + "#/demenagement", "Pratique Guitare : lien vers Réglages › Sauvegarde de la nouvelle adresse");
+ok(await g.locator("#etape-effacer").isHidden(), "Pratique Guitare : pas d'effacement proposé avant la sauvegarde");
+const lireBase = (p) => p.evaluate(async (nom) => (await indexedDB.databases()).some((b) => b.name === nom), BASE_GUITARE);
+etat = await etatAncien(guitare);
+ok(!etat.scopes.includes("/guitar/") && !etat.caches.some((c) => c.includes("/guitar/")) && etat.caches.includes("ma-journee-voisine"),
+  "Pratique Guitare : service worker désinscrit, caches de l'app effacés, cache voisin intact");
+ok(!etat.cles.includes("pg.youtubeKey"), "Pratique Guitare : clé YouTube effacée dès le passage");
+ok(etat.cles.includes("pg.a4") && etat.cles.includes("pg.reprise") && (await lireBase(g)), "Pratique Guitare : partitions et réglages gardés tant que l'import n'est pas confirmé");
+
+const telechargement = g.waitForEvent("download");
+await g.click("#enregistrer");
+const archive = await telechargement;
+const nomArchive = archive.suggestedFilename();
+ok(/^pratique-guitare-export-\d{4}-\d{2}-\d{2}\.zip$/.test(nomArchive), `Pratique Guitare : nom de la sauvegarde (${nomArchive})`);
+const contenu = lireZip(await readFile(await archive.path()));
+const exp = JSON.parse(contenu.get("export.json")?.toString("utf8") || "{}");
+ok(exp.format === "ecosysteme.export" && exp.app === "pratique-guitare" && exp.appVersion === "passeur" && exp.schemaVersion === 2 && exp.formatVersion === 1,
+  "Pratique Guitare : export.json au format commun (version de la base)");
+ok((exp.data?.partitions || []).map((f) => f.id).sort().join() === "g-1,g-2", "Pratique Guitare : seules les partitions qui ont un fichier partent");
+ok(exp.data?.partitions?.find((f) => f.id === "g-1")?.settings?.speed === 0.75, "Pratique Guitare : réglages de lecture des fiches transmis");
+ok(JSON.stringify(exp.data?.preferences) === JSON.stringify({ theme: "light", a4: 442 }), "Pratique Guitare : réglages exportés, ni reprise ni clé YouTube");
+ok(contenu.get("fichiers/g-1")?.equals(Buffer.from([1, 2, 3, 4])) && contenu.get("fichiers/g-1.media")?.equals(Buffer.from([9, 8, 7]))
+  && contenu.get("fichiers/g-2")?.toString("utf8").startsWith("<score-partwise>") && !contenu.has("fichiers/g-3"),
+  "Pratique Guitare : fichiers et enregistrement relus à l'identique");
+ok(!JSON.stringify([...contenu.values()].map((b) => b.toString("latin1"))).includes("cle-youtube-factice"), "Pratique Guitare : aucune clé dans l'archive");
+ok(await g.locator("#etape-effacer").isVisible(), "Pratique Guitare : effacement proposé après la sauvegarde");
+
+await g.click("#effacer");
+await g.waitForFunction(() => document.getElementById("efface").textContent.includes("effacés"));
+etat = await etatAncien(guitare);
+ok(!(await lireBase(g)) && !etat.cles.some((c) => c.startsWith("pg.")), "Pratique Guitare : après confirmation, bibliothèque et clés « pg. » effacées");
+ok(etat.cles.join() === "journee-timers-v1", "Pratique Guitare : données de l'app voisine intactes");
+await g.goto(ANCIENNE + "/guitar/").catch(() => {});
+ok(await attendreAdresse(g, DESTINATION["/guitar/"]) && new URL(g.url()).hash === "", "Pratique Guitare, de retour sans données : redirection simple");
+
+// Réglages seuls : ils partent dans le lien, puis sont effacés ; le fragment d'un écran suit sinon.
+const reglagesSeuls = await navigateur.newContext();
+surveiller(reglagesSeuls);
+const r1 = await reglagesSeuls.newPage();
+await r1.goto(ANCIENNE + "/passeurs.json");
+await r1.evaluate(() => { localStorage.setItem("pg.bpm", "96"); localStorage.setItem("pg.youtubeKey", "cle-youtube-factice"); localStorage.setItem("pg.reprise", "{}"); });
+await r1.goto(ANCIENNE + "/guitar/#/metronome").catch(() => {});
+ok(await attendreAdresse(r1, DESTINATION["/guitar/"] + "#/demenagement/"), "Pratique Guitare, réglages seuls : renvoyés dans le lien");
+const envG = enveloppe(r1.url());
+ok(envG && envG.app === "pratique-guitare" && envG.schemaVersion === 2 && JSON.stringify(envG.data) === JSON.stringify({ partitions: [], preferences: { bpm: 96 } }),
+  "Pratique Guitare, réglages seuls : export au format commun, sans clé ni reprise");
+etat = await etatAncien(reglagesSeuls);
+ok(!etat.cles.some((c) => c.startsWith("pg.")) && !(await lireBase(r1)), "Pratique Guitare, réglages seuls : clés effacées, aucune base créée");
+const r2 = await reglagesSeuls.newPage();
+await r2.goto(ANCIENNE + "/guitar/#/partitions/g-1").catch(() => {});
+ok(await attendreAdresse(r2, DESTINATION["/guitar/"]) && new URL(r2.url()).hash === "#/partitions/g-1", "Pratique Guitare sans données : le lien d'un écran suit tel quel");
+
+// Bibliothèque illisible : ni redirection ni effacement (sauf la clé YouTube), message affiché.
+const illisible = await navigateur.newContext();
+surveiller(illisible);
+const r3 = await illisible.newPage();
+await r3.goto(ANCIENNE + "/passeurs.json");
+await r3.evaluate(() => { localStorage.setItem("pg.a4", "440"); localStorage.setItem("pg.youtubeKey", "cle-youtube-factice"); });
+await r3.addInitScript(() => {
+  IDBFactory.prototype.databases = async () => [{ name: "pratique-guitare", version: 2 }];
+  IDBFactory.prototype.open = function () { throw new DOMException("refusé", "UnknownError"); };
+});
+await r3.goto(ANCIENNE + "/guitar/");
+await r3.waitForFunction(() => document.getElementById("etat").textContent.includes("n'ont pas pu être lues"));
+ok(r3.url() === ANCIENNE + "/guitar/", "Pratique Guitare, bibliothèque illisible : pas de redirection");
+ok((await r3.evaluate(() => [localStorage.getItem("pg.a4"), localStorage.getItem("pg.youtubeKey")]).then((v) => v.join())) === "440,",
+  "Pratique Guitare, bibliothèque illisible : réglages gardés, clé YouTube effacée");
+
 // 5. Sans données : simple redirection, sans lien de déménagement.
 const vierge = await navigateur.newContext();
 surveiller(vierge);
@@ -217,6 +353,9 @@ for (const chemin of Object.keys(liste)) {
   await p.goto(ANCIENNE + chemin).catch(() => {});
   ok(await attendreAdresse(p, DESTINATION[chemin]) && new URL(p.url()).hash === "", `${chemin} sans données : redirection simple`);
 }
+const temoinBase = await vierge.newPage();
+await temoinBase.goto(ANCIENNE + "/passeurs.json");
+ok(!(await temoinBase.evaluate(async () => (await indexedDB.databases()).length)), "sans données : aucune base IndexedDB créée à l'ancienne adresse");
 // Ancienne adresse sans la barre oblique finale : redirigée comme par GitHub Pages, puis passée.
 const sansBarre = await vierge.newPage();
 await sansBarre.goto(ANCIENNE + "/minuterie").catch(() => {});

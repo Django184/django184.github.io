@@ -3,6 +3,7 @@
   "version": 2,
   "passeurs": {
     "/panier-temoin/": "https://panier-temoin.pages.dev/",
-    "/minuterie/": "https://ma-journee-2q9.pages.dev/"
+    "/minuterie/": "https://ma-journee-2q9.pages.dev/",
+    "/guitar/": "https://pratique-guitare.pages.dev/"
   }
 }
